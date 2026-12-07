@@ -36,14 +36,14 @@
 ;   2025-12-08: Added initial support for Commander X16. [DDT]
 ;   2025-12-09: Completed support for Commander X16 [DDT]
 ;   2026-08-30: C64 build: Added support for Kawari hi-res 320x200 with 16 independent colors. [DDT]
-;   2026-11-06: X16 build: Added support for controller (ID=1). Fixed regression causing incorrect init (garbled screen). [DDT]
+;   2026-12-06: X16 build: Added support for controller (ID=1). Fixed regression casusing incorrect init (garbled screeen). [DDT]
 
 
 ; Enable *only* the build you need (set to 1).
-BUILD_C64    = 0 ; Commodore 64 (or C128 in C64 mode).
+BUILD_C64    = 1 ; Commodore 64 (or C128 in C64 mode).
 BUILD_C128   = 0 ; Commodore 128.
 BUILD_MEGA65 = 0 ; Mega65 (384 KB required).
-BUILD_X16    = 1 ; Commander X16 (512 KB required).
+BUILD_X16    = 0 ; Commander X16 (512 KB required).
 BUILD_TED    = 0 ; Commodore TED machines: Plus/4 and C16 with 64 KB.
 BUILD_VIC20  = 0 ; Commodore VIC-20 (16 KB required).
 BUILD_PET    = 0 ; Commodore PET (8 KB required).
@@ -1100,7 +1100,7 @@ str_intro:
         ;.text $0D, "..!? 012349 ABC abcdefghijklmnop" ; Used for testing.
         .text $0D
         .text "ddt's fixed-point mandelbrot", $0D
-        .text "version 2026-08-30", $0D
+        .text "version 2026-12-06", $0D
         ;.text "https://github.com/0x444454/mandelbr8", $0D
         .byte $00
 
