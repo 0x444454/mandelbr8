@@ -36,13 +36,14 @@
 ;   2025-12-08: Added initial support for Commander X16. [DDT]
 ;   2025-12-09: Completed support for Commander X16 [DDT]
 ;   2026-08-30: C64 build: Added support for Kawari hi-res 320x200 with 16 independent colors. [DDT]
+;   2026-11-06: X16 build: Added support for controller (ID=1). Fixed regression causing incorrect init (garbled screen). [DDT]
 
 
 ; Enable *only* the build you need (set to 1).
-BUILD_C64    = 1 ; Commodore 64 (or C128 in C64 mode).
+BUILD_C64    = 0 ; Commodore 64 (or C128 in C64 mode).
 BUILD_C128   = 0 ; Commodore 128.
 BUILD_MEGA65 = 0 ; Mega65 (384 KB required).
-BUILD_X16    = 0 ; Commander X16 (512 KB required).
+BUILD_X16    = 1 ; Commander X16 (512 KB required).
 BUILD_TED    = 0 ; Commodore TED machines: Plus/4 and C16 with 64 KB.
 BUILD_VIC20  = 0 ; Commodore VIC-20 (16 KB required).
 BUILD_PET    = 0 ; Commodore PET (8 KB required).
@@ -597,6 +598,7 @@ done_BEEB:
         INC q_ptr+1
 +       INX
         BNE -
+        BEQ x16_pal_done
 
 tmp_pal:    .byte 0
 
@@ -5777,28 +5779,36 @@ x16_irq:
     ;STA x16_joy
     ;JMP end_x16_irq
         ; We use X16 KERNAL to to read the joystick, and translate to C64 format.
-        LDA #$1F            ; Default to no action (C64 format).
+        LDA #$FF            ; Default to no action (SNES format).
         STA x16_joy
 
         JSR $FF53           ; Call ROM joystick_scan.
-        LDA #0              ; Joy id [0..3].
+        LDA #0              ; Start with ID=0, i.e. virtual joystick (keyboard).
         JSR $FF56           ; Call ROM joystick_get.
         ; Now we have (active low):
         ;   A = Lower SNES bits[7..0] = A,B,Sel,Start,U,D,L,R (or NES = B,Y,Sel,Start,U,D,L,R).
         ;   X = Upper SNES bits[7..0] = A,X,SL,SR,1,1,1,1
         ;   Y = Joy is present: $00=YES, $FF=NO
         ;
-        ; Convert to C64 format.
+        ; Merge virtual and physical joystick states.
         CPY #$00
-        BNE end_x16_irq     ; Joystick not present.
+        BNE +               ; Joystick not present.
+        STA x16_joy
++       LDA #1              ; First physical joystick.
+        JSR $FF56           ; Call ROM joystick_get.
+        CPY #$00
+        BEQ +               ; Joystick present.
+        LDA #$FF            ; Ignore disconnected joystick.
++       AND x16_joy         ; Merge both joystick states.
 
-        ; Joystick present.
+        ; A = B,Y,Sel,Start,U,D,L,R (active low).
         CMP #$FF
-        BEQ end_x16_irq     ; No action.
+        BNE +               ; Any button/direction pressed?
+        LDA #$1F            ; C64 idle state.
+        BRA x16_store_joy   ; Skip conversion.
 
-        ; Something pressed. Convert to C64 format.
-        ;JSR print_a_hex
-        STZ x16_joy
+        ; Convert to C64 format.
++       STZ x16_joy
         LSR                 ; A = 0bbbbUDL, C = R
         ROL x16_joy         ; x16_joy = 0000000R
         LSR                 ; A = 00bbbbUD, C = L
@@ -5808,9 +5818,10 @@ x16_irq:
         LSR                 ; A = 0000bbbb, C = U
         ROL x16_joy         ; x16_joy = 0000RLDU
         EOR #$0F            ; Convert fire buttons to active high.
-        BNE x16_fire        ; Any fire button pressed ?
+        BNE x16_fire        ; Any fire button pressed?
         LDA x16_joy
         ORA #$10            ; Fire NOT pressed.
+x16_store_joy:
         STA x16_joy
 x16_fire:
         ; Now x16_joy = 000FRLDU (C64 format).
