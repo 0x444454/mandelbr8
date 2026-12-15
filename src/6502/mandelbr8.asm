@@ -37,6 +37,7 @@
 ;   2025-12-09: Completed support for Commander X16 [DDT]
 ;   2026-08-30: C64 build: Added support for Kawari hi-res 320x200 with 16 independent colors. [DDT]
 ;   2026-12-06: X16 build: Added support for controller (ID=1). Fixed regression casusing incorrect init (garbled screeen). [DDT]
+;   2026-12-14: C64 build: Kawari (fw >= 1.20+) coproc acceleration (VRAM-resident core).
 
 
 ; Enable *only* the build you need (set to 1).
@@ -766,6 +767,8 @@ done_expansion:
 
 .if BUILD_C64 ; Kawari is only available on C64, at the moment.
         ; Check for Kawari, trying to enable extended features.
+        LDA #0
+        STA kawari_coproc
         LDA #86 ; 'V'
         STA $D03F
         LDA #73 ; 'I'
@@ -776,14 +779,28 @@ done_expansion:
         STA $D03F
         LDA $D03F
         AND #$80
-        BNE no_kawari
-        LDA #MODE_KAWARI
+        BEQ +
+        JMP no_kawari
++       LDA #MODE_KAWARI
         STA mode
+        JSR kawari_coproc_probe
+        STA kawari_coproc
         ; Print "Kawari found" message.
         LDA #<str_kawari
         STA str_ptr
         LDA #>str_kawari
         STA str_ptr+1
+        JSR print_str
+        LDA kawari_coproc
+        BEQ +
+        LDA #<str_coproc
+        LDX #>str_coproc
+        BNE kawari_print_suffix
++       LDA #<str_kawari_cr
+        LDX #>str_kawari_cr
+kawari_print_suffix:
+        STA str_ptr
+        STX str_ptr+1
         JSR print_str
         ; Disable bad-lines.
         LDA #%00000000          ; VIDEO_MODE1 = $50:
@@ -1061,6 +1078,12 @@ space_pressed:
         ; Initialize Q4.10 squares table.
         JSR init_squares_q4_10
 .endif
+.if BUILD_C64
+        LDA kawari_coproc
+        BEQ +
+        JSR kawari_coproc_upload
++
+.endif
 
 
 .if BUILD_ATARI
@@ -1100,14 +1123,17 @@ str_intro:
         ;.text $0D, "..!? 012349 ABC abcdefghijklmnop" ; Used for testing.
         .text $0D
         .text "ddt's fixed-point mandelbrot", $0D
-        .text "version 2026-12-06", $0D
+        .text "version 2026-12-14", $0D
         ;.text "https://github.com/0x444454/mandelbr8", $0D
         .byte $00
 
 .if BUILD_C64
 str_kawari:
-        .text "found kawari.", $0D
-        .byte $00
+        .text "found kawari.", $00
+str_coproc:
+        .text " coproc found."
+str_kawari_cr:
+        .byte $0D, $00
 .endif        
 
 str_wait:
@@ -1326,6 +1352,15 @@ vdc_hires_even_color:   .byte 0     ; Color of current hires even pixel.
 .endif
 
 .if BUILD_C64
+kawari_coproc: .byte 0      ; If non-zero, the Kawari coprocessor is present (firmware v1.20+).
+
+; If we have a Kawari, check if we need to dispatch coproc.
+kawari_first_tile:
+        LDA kawari_coproc
+        BEQ +
+        JMP kawari_coproc_pass
++       JMP first_tile
+
 kawari_palette_RGB:
     .byte   0,   0,   0,  0
     .byte  10,   7,  40,  0
@@ -2626,11 +2661,13 @@ render_tile_kawari:
         STA $D039       ; VIDEO_MEM_1_LO
         LDA bmp_ptr+1
         STA $D03A       ; VIDEO_MEM_1_HI
+kawari_render_init:
         LDX #$00
 copy_tile_row:
-        LDY #$04
+        LDY #$00
 copy_tile_pair:
         ; Even pixel in upper nibble.
+kawari_render_even:
         LDA buf_iters_hr,X
         AND #$0F
         ASL
@@ -2640,16 +2677,20 @@ copy_tile_pair:
         STA pixel_pair
         INX
         ; Odd pixel in lower nibble.
+kawari_render_odd:
         LDA buf_iters_hr,X
         AND #$0F
         ORA pixel_pair
+kawari_render_store:
         STA $D03B       ; VIDEO_MEM_1_VAL: Write packed pixels and autoinc VMEM ptr.
         INX
-        DEY
+        INY
+        CPY #$04
         BNE copy_tile_pair
         CPX #64         ; All 64 pixels done ?
         BEQ copy_tile_done
         ; VIDEO_MEM_1_LO: Jump to next tile row.
+kawari_render_next_row:
         LDA $D039
         CLC
         ADC #156
@@ -2672,6 +2713,58 @@ pixel_pair:
 .byte   $00
 .endif
 
+
+.if BUILD_C64
+; Expand the 40x25 Color RAM image into the linear 320x200 Kawari framebuffer.
+; Each color nibble becomes four identical packed bytes on eight scanlines.
+kawari_copy_lores_colors:
+        LDA #$01                ; Disable VMEM overlay and enable port-1 write autoinc.
+        STA $D03F               ; VIDEO_MEM_FLAGS.
+        LDA #$00
+        STA $D039               ; VIDEO_MEM_1_LO: framebuffer start.
+        LDA kawari_coproc
+        STA $D038               ; MATRIX_BASE: 0 = $0000, 1 = $8000.
+        LSR
+        ROR                     ; A = $00 or $80, respectively.
+        STA $D03A               ; VIDEO_MEM_1_HI.
+        LDA #<COL_RAM
+        STA cram_ptr
+        LDA #>COL_RAM
+        STA cram_ptr+1
+        LDA #LORES_H
+        STA tmp_X
+kawari_copy_color_row:
+        LDX #$08                ; Repeat each Color RAM row for eight scanlines.
+kawari_copy_scanline:
+        LDY #$00
+kawari_copy_color:
+        LDA (cram_ptr),Y
+        AND #$0F
+        STA tmp_A
+        ASL
+        ASL
+        ASL
+        ASL
+        ORA tmp_A               ; Dup color into both packed pixels.
+        STA $D03B
+        STA $D03B
+        STA $D03B
+        STA $D03B               ; 8 pixels == 4 packed bytes.
+        INY
+        CPY #LORES_W
+        BNE kawari_copy_color
+        DEX
+        BNE kawari_copy_scanline
+        CLC
+        LDA cram_ptr
+        ADC #LORES_W
+        STA cram_ptr
+        BCC +
+        INC cram_ptr+1
++       DEC tmp_X
+        BNE kawari_copy_color_row
+        RTS
+.endif
 
 .if BUILD_MEGA65
 ;------------- Render tile (Mega65 version) -------------
@@ -3645,6 +3738,484 @@ vdc_set_most_used_colors:
 ;^^^^^^^^^^^^^^^^^^^^^^^^ END OF C128-ONLY SECTION ^^^^^^^^^^^^^^^^^^^^^^^^
 
 
+;==============================================================
+; Kawari 1.20 coprocessor support (C64 build only).
+;
+; The coproc lives in VRAM, and (unlike the host 6510 CPU) it cannot access any system resources (host RAM, host I/O).
+; The coproc cannot access Kawari registers, so no hardware MUL for us :_(.
+; Nevertheless it runs at a much higher speed, and we take advantage of it with soft mul.
+;
+; Setup:
+; - Copy the existing assembled calculation/rendering code at identical addresses, to avoid redundant code (at the cost of some ugly patching, see below).
+; - Do some ugly patches in VRAM, as even with identical addresses, the code must be slightly different.
+;
+; Kawari VRAM map:
+;  $0000-$01FF : Coproc zero page and stack.
+;  $0800-$1FFF : Copy of host (main 6510) low-memory code.
+;  $2000-$23E7 : Lo-res iteration buffer, 40*25 bytes.
+;  $2400-$243F : Hi-res iteration buffer, 8*8 bytes.
+;  $2500       : Completion mailbox (0=running, $A5=done).
+;  $2800-$3FFF : Coproc/host helpers (same addresses as in host RAM).
+;  $4000-$4FFF : Original Mandelbrot calc routine and soft-mul code/tabs.
+;  $5000-$7FFF : First 12 KB of the full 32 KB squares table (abs input < 6.0), still granting ~99% squares LUT hit rate (full set image).
+;  $8000-$FCFF : Packed 320x200 (4 bpp) framebuffer (32000 bytes).
+;  $FD00-$FFFF : [unused]
+;
+; Host Kawari helpers code is stored in the VIC-II bitmap DRAM area, which we don't need to use with Kawari (because we use VRAM).
+; If Kawari is not present, then these helpers are useless, and can be safely overwritten by VIC-II bitmap.
+;
+.if BUILD_C64
+
+COPROC_LR_BUF     = $2000
+COPROC_HR_BUF     = $2400
+COPROC_MAILBOX    = $2500
+COPROC_RENDER_PTR = $0A     ; This is a ZP addr in VRAM.
+COPROC_FB         = $8000
+COPROC_SQR_END    = $8000
+COPROC_DONE       = $A5     ; Done mailbox signal.
+
+.if COPROC_FB + 160*200 > $FFFA
+        .error "Kawari framebuf overlaps coproc interrupt vecs."
+.endif
+.if COPROC_LR_BUF + LORES_W*LORES_H > COPROC_HR_BUF || COPROC_HR_BUF+64 > COPROC_MAILBOX
+        .error "Kawari coproc iters bufs overlap."
+.endif
+
+        * = $2800
+
+; Exec probe.
+; A running coproc must handle the mailbox, so make sur we there's someone there.
+; [This is similar to a safe TI-99 F18A detection].
+;
+kawari_probe_entry:
+        SEI
+        CLD
+        LDA #COPROC_DONE
+        STA COPROC_MAILBOX
+kawari_probe_halt:
+        JMP kawari_probe_halt
+
+
+; Coproc calc entry (start).
+;
+kawari_coproc_entry:
+        SEI
+        CLD             ; Just in case.
+        ; Reset stack.
+        LDX #$FF
+        TXS
+        ; Init mul tabs.
+        JSR mulu_init
+        JMP first_tile
+
+
+; Coproc calc end.
+; Note: Both ends of pass are patched to jump here.
+;
+kawari_coproc_done:
+        LDA #COPROC_DONE
+        STA COPROC_MAILBOX
+kawari_coproc_halt:
+        JMP kawari_coproc_halt ; The host will assert RESET.
+
+
+; This is the Kawari coproc square LUT impl.
+; We use a reduced 12 KB table, which works in most cases (small magnitudes).
+; For larger magnitudes, we fall back to sw mul.
+;
+kawari_coproc_square:
+        LDA squares+1
+        CMP #>(COPROC_SQR_END - SQR_TAB)
+        BCS kawari_coproc_square_slow
+        ; Magnitude is low enough. Use 12KB LUT.
+        JMP square_table_offset
+
+kawari_coproc_square_slow:
+        LDA squares
+        STA x0
+        STA y0
+        LDA squares+1
+        STA x1
+        STA y1
+        JSR multiply_Q5_11_signed
+        ; Restore original zy for the next multiplication.
+        LDA zy
+        STA y0
+        LDA zy+1
+        STA y1
+        RTS
+
+
+; Coproc lives in VRAM and can directly render to VRAM.
+;
+kawari_coproc_render:
+        LDA bmp_ptr
+        STA COPROC_RENDER_PTR
+        LDA bmp_ptr+1
+        STA COPROC_RENDER_PTR+1
+        JMP kawari_render_init
+        
+kawari_coproc_render_row:
+        CLC
+        LDA COPROC_RENDER_PTR
+        ADC #160
+        STA COPROC_RENDER_PTR
+        BCC +
+        INC COPROC_RENDER_PTR+1
++       JMP copy_tile_row
+
+
+
+; -----------------------------------------------------------------------------
+; Host-side Kawari routines follow (run by the host 6510).
+; -----------------------------------------------------------------------------
+
+
+
+; Enable the extra 256 regs overlay at $0000.
+;
+kawari_cpu_overlay:
+        LDA #$20            ; Enable overlay and disable port 1 and 2 funcs.
+        STA $D03F           ;   VIDEO_MEM_FLAGS
+        LDA #0              ; Select overlay addr page.
+        STA $D03A           ;   VIDEO_MEM_1_HI
+        RTS
+
+
+; Reset the Kawari coproc.
+;
+kawari_cpu_reset:
+        JSR kawari_cpu_overlay  ; Enable extended regs overlay.
+        LDA #$22                ; Reg: CPU_CTRL.
+        STA $D039
+        LDA #1                  ; Assert coproc RESET.
+        STA $D03B
+        RTS
+
+
+; Start coproc at given address.
+;
+; Inputs:
+;   X/Y = start vector LO/HI.
+kawari_cpu_start:
+        JSR kawari_cpu_overlay
+        LDA #$20                ; Reg: CPU_START_LO.
+        STA $D039
+        STX $D03B               ; Start addr LO.
+        
+        LDA #$21                ; Reg: CPU_START_HI.
+        STA $D039
+        STY $D03B               ; Start addr HI.
+        
+        LDA #$2B                ; Reg: CPU_SPEED.
+        STA $D039
+        LDA #0                  ; Fastest speed.
+        STA $D03B
+        
+        LDA #$22                ; Reg: CPU_CTRL.
+        STA $D039 
+        LDA #0                  ; Clear RESET: co-processor starts at CPU_START addr.
+        STA $D03B
+        
+        RTS
+
+
+
+; Select a fixed raw VRAM mailbox address (no overlay or auto-increment).
+kawari_mailbox_select:
+        LDA #0                  ; Zero these (just in case):
+        STA $D03F               ;   Reg: VIDEO_MEM_FLAGS
+        STA $D035               ;   Reg: VIDEO_MEM_1_IDX
+        ; Set COPROC_MAILBOX.
+        LDA #<COPROC_MAILBOX
+        STA $D039
+        LDA #>COPROC_MAILBOX
+        STA $D03A
+        RTS
+
+
+; Copy DRAM pages to their identical VRAM address.
+; Inputs:
+;   A = Start page.
+;   X = End page (not copied).
+;
+kawari_upload_pages:
+        STA str_ptr+1
+        STA $D03A
+        LDA #0
+        STA str_ptr
+        STA $D035
+        STA $D039
+        LDA #1
+        STA $D03F           ; Raw VRAM, port A auto-increment.
+        LDY #0
+-       LDA (str_ptr),Y
+        STA $D03B
+        INY
+        BNE -
+        INC str_ptr+1
+        CPX str_ptr+1
+        BNE -
+        RTS
+        
+
+; Check if we have a coproc.
+; We first check the firmware version (i.e. Kawari fw version >= v1.20).
+;
+; Outputs:
+;   A = 1 if coproc found, else 0.
+;
+kawari_coproc_probe:
+        
+        ; First check Kawari fw version.
+        JSR kawari_cpu_overlay
+        LDA #$83
+        STA $D039
+        LDA $D03B           ; VERSION_MAJOR.
+        CMP #$FF
+        BEQ kawari_probe_absent
+        CMP #1
+        BCC kawari_probe_absent
+        BNE kawari_probe_version_ok
+        LDA #$84
+        STA $D039
+        LDA $D03B           ; VERSION_MINOR.
+        CMP #20
+        BCC kawari_probe_absent
+
+kawari_probe_version_ok:
+        ; Then make sure coproc is working...
+        JSR kawari_cpu_reset
+        LDA #>kawari_probe_entry
+        LDX #>(kawari_probe_entry + $100)
+        JSR kawari_upload_pages
+        JSR kawari_mailbox_select
+        LDA #0
+        STA $D03B
+        LDX #<kawari_probe_entry
+        LDY #>kawari_probe_entry
+        JSR kawari_cpu_start
+        JSR kawari_mailbox_select
+        ; Is the coproc there ? Hello ?
+        ; We wait a bit for an answer (should be long enough), then give up and assume coproc is not present.
+        LDX #0 
+-       LDA $D03B
+        CMP #COPROC_DONE        ; Did we get an answer ?
+        BEQ kawari_probe_present
+        DEX
+        BNE -
+        JSR kawari_cpu_reset
+
+kawari_probe_absent:
+        LDA #0              ; Coproc NOT FOUND.
+        STA $D03F           ; Restore raw VRAM access.
+        RTS
+
+kawari_probe_present:
+        JSR kawari_cpu_reset
+        ; Disable regs overlay.
+        LDA #0
+        STA $D03F           ; Reg: VIDEO_MEM_FLAGS
+        LDA #1              ; Coproc FOUND.
+        RTS
+
+
+; Upload the 6510 calc routine and the helper block.
+; We also need to upload the software mul code because coproc cannot access hw mul.
+; We also upload the first 12KB of the squares LUT (good enough for speedup).
+kawari_coproc_upload:
+        JSR kawari_cpu_reset
+        LDA #$08
+        LDX #$20
+        JSR kawari_upload_pages
+        LDA #$28
+        LDX #>COPROC_SQR_END
+        JSR kawari_upload_pages
+
+        ; Apply code patches to VRAM.
+        ; Each patch record contains:
+        ;   - dst addr (word), len (byte), [len] data bytes.
+        ; Port 1 auto-inc is still enabled here (back from from kawari_upload_pages).
+        LDA #<kawari_patch_table
+        STA str_ptr
+        LDA #>kawari_patch_table
+        STA str_ptr+1
+        LDY #0
+kawari_patch_next:
+        JSR kawari_patch_read
+        STA $D039
+        JSR kawari_patch_read
+        STA $D03A
+        JSR kawari_patch_read
+        TAX                     ; Num of replacement bytes.
+        BEQ kawari_patch_advance
+kawari_patch_byte:
+        JSR kawari_patch_read
+        STA $D03B
+        DEX
+        BNE kawari_patch_byte
+kawari_patch_advance:
+        LDA str_ptr
+        CMP #<kawari_patch_end
+        BNE kawari_patch_next
+        LDA str_ptr+1
+        CMP #>kawari_patch_end
+        BNE kawari_patch_next
+        RTS
+
+
+; Read the next patch table byte and advance the 16-bit pointer.
+; Y = 0. X and Y are preserved.
+kawari_patch_read:
+        LDA (str_ptr),Y
+        INC str_ptr
+        BNE +
+        INC str_ptr+1
++       RTS
+
+
+; JMP absolute = $4C. The target instructions are at least 3 bytes long.
+; All labels resolve at assembly time, so no hardcoded code addresses occur.
+kawari_patch_table:
+                                                                ; PATCHED RESULT IN VRAM:
+        .word nxt_iter
+        .byte 3,$4C,<no_recalc,>no_recalc                       ;   JMP no_recalc
+        .word kawari_mult_select
+        .byte 3,$4C,<zxzy_sw,>zxzy_sw                           ;   JMP zxzy_sw
+        .word skip_buf_it
+        .byte 3,$4C,<nxt_point,>nxt_point                       ;   JMP nxt_point
+        .word switch_to_hires
+        .byte 3,$4C,<kawari_coproc_done,>kawari_coproc_done     ;   JMP kawari_coproc_done
+        .word no_more_passes
+        .byte 3,$4C,<kawari_coproc_done,>kawari_coproc_done     ;   JMP kawari_coproc_done
+        .word fetch_square
+        .byte 3,$4C,<kawari_coproc_square,>kawari_coproc_square ;   JMP kawari_coproc_square
+        .word render_tile_kawari
+        .byte 3,$4C,<kawari_coproc_render,>kawari_coproc_render ;   JMP kawari_coproc_render
+        .word kawari_render_next_row
+        .byte 3,$4C,<kawari_coproc_render_row,>kawari_coproc_render_row ;   JMP kawari_coproc_render_row
+        .word kawari_render_store
+        .byte 3,$91,COPROC_RENDER_PTR,$EA                       ;   STA (COPROC_RENDER_PTR),Y
+                                                                ;   NOP
+        .word kawari_render_even+2
+        .byte 1,>COPROC_HR_BUF                                  ;   LDA COPROC_HR_BUF,X
+        .word kawari_render_odd+2
+        .byte 1,>COPROC_HR_BUF                                  ;   LDA COPROC_HR_BUF,X
+        .word kawari_calc_lr_hi+1
+        .byte 1,>COPROC_LR_BUF                                  ;   LDA #>COPROC_LR_BUF
+        .word kawari_calc_hr_hi+1
+        .byte 1,>COPROC_HR_BUF                                  ;   LDA #>COPROC_HR_BUF
+        .word kawari_skip_lr_hi+1
+        .byte 1,>COPROC_LR_BUF                                  ;   LDA #>COPROC_LR_BUF
+
+kawari_patch_end:
+.if kawari_patch_end == kawari_patch_table
+        .error "Kawari coproc patch tab is empty."
+.endif
+
+
+
+; Start a lo-res or hi-res pass.
+; The host 6510 still handles UI.
+; The coproc works independently until done or user input aborts.
+;
+kawari_coproc_pass:
+        JSR kawari_cpu_reset
+        LDA res
+        BEQ +
+        LDA #<COPROC_FB
+        STA bmp_ptr
+        LDA #>COPROC_FB
+        STA bmp_ptr+1
++       LDA #0
+        STA $D035
+        STA $D039
+        STA $D03A
+        LDA #1
+        STA $D03F           ; Raw VRAM, auto-increment.
+        ; Sync ZP, including all coordinates, increments and max_iter.
+        LDX #0
+-       LDA $00,X
+        STA $D03B
+        INX
+        BNE -
+        ; Mode and resolution are ordinary memory, not ZP.
+        LDA #<mode
+        STA $D039
+        LDA #>mode
+        STA $D03A
+        LDA mode
+        STA $D03B
+        LDA res
+        STA $D03B
+        JSR kawari_mailbox_select
+        LDA #0
+        STA $D03B
+        LDX #<kawari_coproc_entry
+        LDY #>kawari_coproc_entry
+        JSR kawari_cpu_start
+        JSR kawari_mailbox_select
+kawari_coproc_wait:
+        JSR check_userinput
+        BEQ kawari_coproc_abort
+        LDA $D03B
+        CMP #COPROC_DONE
+        BNE kawari_coproc_wait
+        JSR kawari_cpu_reset
+        LDA #1
+        STA $D03F           ; Raw VRAM, auto-increment.
+        LDA res
+        BEQ kawari_coproc_copy_lr
+        JMP no_more_passes
+kawari_coproc_abort:
+        JSR kawari_cpu_reset
+        LDA #1
+        STA $D03F
+        JMP first_pass
+
+
+; C64 Color RAM is not accessible to the coproc.
+; Copy the finished lo-res preview to Color RAM (and retain its full iteration counts in VRAM for the existing hi-res skip heuristic).
+; The existing switch-to-hires code expands Color RAM into the upper VRAM framebuffer.
+; This is required to initialize even the hi-res tiles that will be skipped.
+kawari_coproc_copy_lr:
+        LDA #<COPROC_LR_BUF
+        STA $D039
+        LDA #>COPROC_LR_BUF
+        STA $D03A
+        LDX #0
+-       LDA $D03B
+        AND #$0F
+        STA COL_RAM,X
+        INX
+        BNE -
+-       LDA $D03B
+        AND #$0F
+        STA COL_RAM+$100,X
+        INX
+        BNE -
+-       LDA $D03B
+        AND #$0F
+        STA COL_RAM+$200,X
+        INX
+        BNE -
+-       LDA $D03B
+        AND #$0F
+        STA COL_RAM+$300,X
+        INX
+        CPX #LORES_W*LORES_H-$300
+        BNE -
+        JMP switch_to_hires
+
+.if * > $4000
+        .error "Kawari coprocessor helpers overlap Mandelbrot core."
+.endif
+.if res != mode+1
+        .error "Kawari coprocessor sync assumes adjacent mode/res."
+.endif
+.endif ; BUILD_C64
+
+
 ;------------- Mandelbrot calculation -------------
 .if BUILD_BEEB
         * = $1C00
@@ -3810,7 +4381,11 @@ nxt_pass:
         STA cram_ptr
         LDA #>COL_RAM
         STA cram_ptr+1
+.if BUILD_C64
+        JMP kawari_first_tile
+.else
         JMP first_tile
+.endif
 
 hi_res:
         ; Hi-res mode second-pass.
@@ -3932,7 +4507,11 @@ hi_res:
         LDA ay+1
         ADC #0
         STA ay+1
+.if BUILD_C64
+        JMP kawari_first_tile
+.else
         JMP first_tile
+.endif
 
 no_VIC2ish_setup:
 
@@ -3988,12 +4567,14 @@ no_skip:
         ; Use lo-res iterations buffer.
         LDA #<buf_iters_lr
         STA buf_it_ptr
+kawari_calc_lr_hi:
         LDA #>buf_iters_lr
         STA buf_it_ptr+1
         JMP done_it_buf
 +       ; Use hi-res iterations buffer.
         LDA #<buf_iters_hr
         STA buf_it_ptr
+kawari_calc_hr_hi:
         LDA #>buf_iters_hr
         STA buf_it_ptr+1
         JMP done_it_buf
@@ -4100,7 +4681,8 @@ zx2_done:
 
         ; zy = 2 * zx * zy
         
-.if BUILD_C64        
+.if BUILD_C64
+kawari_mult_select:
         LDA mode
         AND #MODE_KAWARI
         BEQ zxzy_sw
@@ -4623,6 +5205,7 @@ check_skippable:
         LDA #<buf_iters_lr
         ADC tile_num
         STA buf_it_ptr
+kawari_skip_lr_hi:
         LDA #>buf_iters_lr
         ADC tile_num+1
         STA buf_it_ptr+1
@@ -5906,16 +6489,20 @@ square_Q5_11:
         SBC x1
         STA squares+1
         BPL fetch_square   ; Always positive (i.e. branch always).
+
 not_neg:
         LDA x0
         AND #$FE            ; Make even.
         STA squares
         LDA x1
         STA squares+1
+
 fetch_square:        
         ; Fetch from table.
         CLC
         LDA squares+1
+
+square_table_offset:
         ADC #>SQR_TAB       ; Table offset
         STA squares+1
         LDY #$00
@@ -5974,6 +6561,9 @@ enable_buf_it:  .byte 1
 .if BUILD_C64
 buf_iters_lr = $E000
 buf_iters_hr = $E800
+.if (buf_iters_lr & $FF) != (COPROC_LR_BUF & $FF) || (buf_iters_hr & $FF) != (COPROC_HR_BUF & $FF)
+        .error "Kawari coprocessor buffer patches assume identical low bytes."
+.endif
 .elif BUILD_C128
 buf_iters_lr = $E000
 buf_iters_hr = $F000
@@ -6338,54 +6928,6 @@ mulu_init:
     sta p_neg_sqr_hi+1
     rts
 
-.if BUILD_C64
-; Expand the 40x25 Color RAM image into the linear 320x200 Kawari framebuffer.
-; Each color nibble becomes four identical packed bytes on eight scanlines.
-kawari_copy_lores_colors:
-        LDA #$01                ; Disable VMEM overlay and enable port-1 write autoinc.
-        STA $D03F               ; VIDEO_MEM_FLAGS.
-        LDA #$00
-        STA $D038               ; VIDEO_MODE2: framebuffer MATRIX_BASE = lower 32 KB.
-        STA $D039               ; VIDEO_MEM_1_LO: framebuffer start.
-        STA $D03A               ; VIDEO_MEM_1_HI.
-        LDA #<COL_RAM
-        STA cram_ptr
-        LDA #>COL_RAM
-        STA cram_ptr+1
-        LDA #LORES_H
-        STA tmp_X
-kawari_copy_color_row:
-        LDX #$08                ; Repeat each Color RAM row for eight scanlines.
-kawari_copy_scanline:
-        LDY #$00
-kawari_copy_color:
-        LDA (cram_ptr),Y
-        AND #$0F
-        STA tmp_A
-        ASL
-        ASL
-        ASL
-        ASL
-        ORA tmp_A               ; Dup color into both packed pixels.
-        STA $D03B
-        STA $D03B
-        STA $D03B
-        STA $D03B               ; 8 pixels == 4 packed bytes.
-        INY
-        CPY #LORES_W
-        BNE kawari_copy_color
-        DEX
-        BNE kawari_copy_scanline
-        CLC
-        LDA cram_ptr
-        ADC #LORES_W
-        STA cram_ptr
-        BCC +
-        INC cram_ptr+1
-+       DEC tmp_X
-        BNE kawari_copy_color_row
-        RTS
-.endif
 
 .if * > SQR_TAB
     .error "Assembled post-table code overrun over square tab."
