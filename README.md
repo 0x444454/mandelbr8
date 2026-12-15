@@ -58,7 +58,7 @@ Note: Zooming in over the precision limit can cause a solid color screen to be r
 - First pass: 40x25, 16 colors
 - Second pass:
   - VIC-II and TED: 160x200, 16 colors (multicolor bitmap)
-  - Kawari: 320x200, 16 colors (no color clashes)
+  - Kawari: 320x200, 16 colors (no color clashes). Coprocessor supported (requires Kawari firmware >= 1.20).
 
 ### C128 80 column mode:
 - First pass: 80x50, 16 colors
